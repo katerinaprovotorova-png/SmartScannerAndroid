@@ -500,12 +500,36 @@ private fun correctDocumentPerspective(imageFile: File): Boolean {
 
 private fun orderDocumentCorners(points: Array<Point>): Array<Point>? {
     if (points.size != 4) return null
-    val topLeft = points.minByOrNull { it.x + it.y } ?: return null
-    val bottomRight = points.maxByOrNull { it.x + it.y } ?: return null
-    val topRight = points.minByOrNull { it.y - it.x } ?: return null
-    val bottomLeft = points.maxByOrNull { it.y - it.x } ?: return null
-    val ordered = arrayOf(topLeft, topRight, bottomRight, bottomLeft)
-    return if (ordered.toSet().size == 4) ordered else null
+
+    // Sort around the quadrilateral centre first. This is more stable than
+    // independently selecting min/max x+y and x-y, which can select the same
+    // point twice when a document is strongly tilted.
+    val centerX = points.map { it.x }.average()
+    val centerY = points.map { it.y }.average()
+    val cyclic = points.sortedBy {
+        kotlin.math.atan2(it.y - centerY, it.x - centerX)
+    }
+
+    // In image coordinates this cyclic order is TL -> TR -> BR -> BL
+    // after rotating the smallest x+y corner to the first position.
+    val start = cyclic.indices.minByOrNull { index ->
+        cyclic[index].x + cyclic[index].y
+    } ?: return null
+    val ordered = Array(4) { offset -> cyclic[(start + offset) % 4] }
+
+    if (ordered.toSet().size != 4) return null
+
+    // Reject degenerate quadrilaterals before calculating a perspective warp.
+    val polygon = MatOfPoint(*ordered)
+    return try {
+        if (Imgproc.isContourConvex(polygon) && Imgproc.contourArea(polygon) > 1.0) {
+            ordered
+        } else {
+            null
+        }
+    } finally {
+        polygon.release()
+    }
 }
 
 private fun distance(a: Point, b: Point): Double {
