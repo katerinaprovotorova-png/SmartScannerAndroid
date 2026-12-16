@@ -77,6 +77,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import org.opencv.android.OpenCVLoader
+import org.opencv.core.Mat
+import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
+import org.opencv.core.Point
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
+import org.opencv.android.Utils
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -150,9 +158,9 @@ private fun CloudNodeScannerApp() {
                         processImage(context, capture,
                             onText = { recognizedText = it },
                             onBarcode = { barcodeText = it },
-                            onComplete = {
+                            onComplete = { corrected ->
                                 busy = false
-                                status = "Сканирование сохранено"
+                                status = if (corrected) "Документ выровнен и сохранён" else "Сканирование сохранено"
                                 refreshHistory++
                             })
                     },
@@ -305,22 +313,11 @@ private fun processImage(
     file: File,
     onText: (String) -> Unit,
     onBarcode: (String) -> Unit,
-    onComplete: () -> Unit
+    onComplete: (Boolean) -> Unit
 ) {
-    val image = try { InputImage.fromFilePath(context, android.net.Uri.fromFile(file)) } catch (_: Exception) { null }
-    if (image == null) { onComplete(); return }
-    val scanner = BarcodeScanning.getClient()
     val executor = Executors.newSingleThreadExecutor()
-    var pendingTasks = 2
-    val finishLock = Any()
-    fun finishOne() {
-        val allDone = synchronized(finishLock) {
-            pendingTasks -= 1
-            pendingTasks == 0
-        }
-        if (allDone) onComplete()
-    }
     executor.execute {
+        val corrected = try { correctDocumentPerspective(file) } catch (_: Exception) { false }
         val text = try {
             recognizeRussianText(context, file)
         } catch (_: Exception) {
@@ -328,17 +325,194 @@ private fun processImage(
         }
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             onText(text)
-            finishOne()
+            val image = try {
+                InputImage.fromFilePath(context, android.net.Uri.fromFile(file))
+            } catch (_: Exception) {
+                null
+            }
+            if (image == null) {
+                onBarcode("")
+                onComplete(corrected)
+            } else {
+                val scanner = BarcodeScanning.getClient()
+                scanner.process(image)
+                    .addOnSuccessListener { codes ->
+                        onBarcode(codes.mapNotNull { it.rawValue }.distinct().joinToString("\\n"))
+                    }
+                    .addOnFailureListener { onBarcode("") }
+                    .addOnCompleteListener {
+                        scanner.close()
+                        onComplete(corrected)
+                    }
+            }
+            executor.shutdown()
         }
-        executor.shutdown()
     }
-    scanner.process(image)
-        .addOnSuccessListener { codes -> onBarcode(codes.mapNotNull { it.rawValue }.distinct().joinToString("\n")) }
-        .addOnFailureListener { onBarcode("") }
-        .addOnCompleteListener { scanner.close(); finishOne() }
 }
 
+/**
+ * Finds the largest reliable four-corner contour and rectifies the photograph.
+ * If no convincing page boundary is detected, the original image is preserved.
+ */
+private fun correctDocumentPerspective(imageFile: File): Boolean {
+    if (!OpenCVLoader.initLocal()) return false
 
+    val original = BitmapFactory.decodeFile(imageFile.absolutePath) ?: return false
+    val maxDimension = 1600
+    val scale = minOf(1f, maxDimension.toFloat() / maxOf(original.width, original.height))
+    val analysisBitmap = if (scale < 1f) {
+        BitmapFactory.createScaledBitmap(
+            original,
+            (original.width * scale).toInt().coerceAtLeast(1),
+            (original.height * scale).toInt().coerceAtLeast(1),
+            true
+        )
+    } else original
+
+    val rgba = Mat()
+    val gray = Mat()
+    val blurred = Mat()
+    val edges = Mat()
+    val hierarchy = Mat()
+    var kernel = Mat()
+    val warped = Mat()
+    val transform = Mat()
+    val contours = ArrayList<MatOfPoint>()
+    var sourcePoints: MatOfPoint2f? = null
+    var destinationPoints: MatOfPoint2f? = null
+
+    try {
+        Utils.bitmapToMat(analysisBitmap, rgba)
+        Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+        Imgproc.GaussianBlur(gray, blurred, Size(5.0, 5.0), 0.0)
+        Imgproc.Canny(blurred, edges, 60.0, 180.0)
+        kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+        Imgproc.dilate(edges, edges, kernel)
+        Imgproc.findContours(edges, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+
+        val imageArea = rgba.rows().toDouble() * rgba.cols().toDouble()
+        var bestCorners: Array<Point>? = null
+        var bestArea = imageArea * 0.15
+
+        for (contour in contours) {
+            val curve = MatOfPoint2f(*contour.toArray())
+            val perimeter = Imgproc.arcLength(curve, true)
+            val approx = MatOfPoint2f()
+            Imgproc.approxPolyDP(curve, approx, perimeter * 0.02, true)
+            curve.release()
+
+            if (approx.total() == 4L) {
+                val integerContour = MatOfPoint(*approx.toArray())
+                val area = Imgproc.contourArea(integerContour)
+                if (area > bestArea && Imgproc.isContourConvex(integerContour)) {
+                    bestArea = area
+                    bestCorners = approx.toArray()
+                }
+                integerContour.release()
+            }
+            approx.release()
+        }
+
+        val corners = bestCorners ?: return false
+        val ordered = orderDocumentCorners(corners) ?: return false
+        val sx = original.width.toDouble() / analysisBitmap.width.toDouble()
+        val sy = original.height.toDouble() / analysisBitmap.height.toDouble()
+        val points = ordered.map { Point(it.x * sx, it.y * sy) }
+
+        val widthTop = distance(points[0], points[1])
+        val widthBottom = distance(points[3], points[2])
+        val heightLeft = distance(points[0], points[3])
+        val heightRight = distance(points[1], points[2])
+        val outputWidth = maxOf(widthTop, widthBottom).toInt()
+        val outputHeight = maxOf(heightLeft, heightRight).toInt()
+        if (outputWidth < 200 || outputHeight < 200) return false
+
+        sourcePoints = MatOfPoint2f(*points.toTypedArray())
+        destinationPoints = MatOfPoint2f(
+            Point(0.0, 0.0),
+            Point((outputWidth - 1).toDouble(), 0.0),
+            Point((outputWidth - 1).toDouble(), (outputHeight - 1).toDouble()),
+            Point(0.0, (outputHeight - 1).toDouble())
+        )
+        val perspective = Imgproc.getPerspectiveTransform(sourcePoints, destinationPoints)
+        try {
+            val originalMat = Mat()
+            try {
+                Utils.bitmapToMat(original, originalMat)
+                Imgproc.warpPerspective(
+                    originalMat,
+                    warped,
+                    perspective,
+                    Size(outputWidth.toDouble(), outputHeight.toDouble()),
+                    Imgproc.INTER_CUBIC
+                )
+                val correctedBitmap = android.graphics.Bitmap.createBitmap(
+                    outputWidth,
+                    outputHeight,
+                    android.graphics.Bitmap.Config.ARGB_8888
+                )
+                try {
+                    Utils.matToBitmap(warped, correctedBitmap)
+                    val temporary = File(imageFile.parentFile, imageFile.name + ".corrected")
+                    java.io.FileOutputStream(temporary).use { output ->
+                        if (!correctedBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 94, output)) {
+                            throw IllegalStateException("Не удалось сохранить выровненное изображение")
+                        }
+                    }
+                    val backup = File(imageFile.parentFile, imageFile.name + ".original")
+                    if (backup.exists()) backup.delete()
+                    if (!imageFile.renameTo(backup)) {
+                        temporary.delete()
+                        return false
+                    }
+                    if (!temporary.renameTo(imageFile)) {
+                        backup.renameTo(imageFile)
+                        temporary.delete()
+                        return false
+                    }
+                    backup.delete()
+                    return true
+                } finally {
+                    correctedBitmap.recycle()
+                }
+            } finally {
+                originalMat.release()
+            }
+        } finally {
+            perspective.release()
+        }
+    } finally {
+        original.recycle()
+        if (analysisBitmap !== original) analysisBitmap.recycle()
+        rgba.release()
+        gray.release()
+        blurred.release()
+        edges.release()
+        hierarchy.release()
+        kernel.release()
+        contours.forEach { it.release() }
+        warped.release()
+        transform.release()
+        sourcePoints?.release()
+        destinationPoints?.release()
+    }
+}
+
+private fun orderDocumentCorners(points: Array<Point>): Array<Point>? {
+    if (points.size != 4) return null
+    val topLeft = points.minByOrNull { it.x + it.y } ?: return null
+    val bottomRight = points.maxByOrNull { it.x + it.y } ?: return null
+    val topRight = points.minByOrNull { it.y - it.x } ?: return null
+    val bottomLeft = points.maxByOrNull { it.y - it.x } ?: return null
+    val ordered = arrayOf(topLeft, topRight, bottomRight, bottomLeft)
+    return if (ordered.toSet().size == 4) ordered else null
+}
+
+private fun distance(a: Point, b: Point): Double {
+    val dx = a.x - b.x
+    val dy = a.y - b.y
+    return kotlin.math.sqrt(dx * dx + dy * dy)
+}
 
 private fun recognizeRussianText(context: android.content.Context, imageFile: File): String {
     val root = File(context.filesDir, "tesseract")
