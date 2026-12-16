@@ -289,19 +289,31 @@ private fun processImage(
     if (image == null) { onComplete(); return }
     val scanner = BarcodeScanning.getClient()
     val executor = Executors.newSingleThreadExecutor()
+    var pendingTasks = 2
+    val finishLock = Any()
+    fun finishOne() {
+        val allDone = synchronized(finishLock) {
+            pendingTasks -= 1
+            pendingTasks == 0
+        }
+        if (allDone) onComplete()
+    }
     executor.execute {
         val text = try {
             recognizeRussianText(context, file)
         } catch (_: Exception) {
-            "Не удалось распознать текст. Проверьте подключение к интернету при первой загрузке языковой модели."
+            "Не удалось распознать текст. При первом запуске проверьте подключение к интернету для загрузки русской модели."
         }
-        android.os.Handler(android.os.Looper.getMainLooper()).post { onText(text) }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            onText(text)
+            finishOne()
+        }
         executor.shutdown()
     }
     scanner.process(image)
         .addOnSuccessListener { codes -> onBarcode(codes.mapNotNull { it.rawValue }.distinct().joinToString("\n")) }
         .addOnFailureListener { onBarcode("") }
-        .addOnCompleteListener { scanner.close(); onComplete() }
+        .addOnCompleteListener { scanner.close(); finishOne() }
 }
 
 
@@ -345,9 +357,14 @@ private fun recognizeRussianText(context: android.content.Context, imageFile: Fi
         if (!tess.init(root.absolutePath, "rus")) {
             throw IllegalStateException("Не удалось запустить русское распознавание")
         }
-        tess.setImage(android.graphics.BitmapFactory.decodeFile(imageFile.absolutePath)
-            ?: throw IllegalStateException("Не удалось открыть изображение"))
-        tess.getUTF8Text()?.trim().orEmpty().ifBlank { "Текст на изображении не найден" }
+        val bitmap = android.graphics.BitmapFactory.decodeFile(imageFile.absolutePath)
+            ?: throw IllegalStateException("Не удалось открыть изображение")
+        try {
+            tess.setImage(bitmap)
+            tess.getUTF8Text()?.trim().orEmpty().ifBlank { "Текст на изображении не найден" }
+        } finally {
+            bitmap.recycle()
+        }
     } finally {
         tess.recycle()
     }
