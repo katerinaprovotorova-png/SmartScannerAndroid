@@ -31,10 +31,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -47,6 +49,8 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
@@ -152,17 +156,16 @@ private fun CloudNodeScannerApp() {
                                 refreshHistory++
                             })
                     },
-                    onCreatePdf = {
-                        latestFile?.let { source ->
-                            val pdf = createPdf(context.getExternalFilesDir("Документы") ?: context.filesDir, source)
-                            status = if (pdf != null) "PDF сохранён: ${pdf.name}" else "Не удалось создать PDF"
-                            refreshHistory++
-                        }
+                    onCreatePdf = { source, name ->
+                        val pdf = createPdf(context.getExternalFilesDir("Документы") ?: context.filesDir, source, name)
+                        status = if (pdf != null) "Документ сохранён: ${pdf.name}" else "Не удалось создать PDF"
+                        refreshHistory++
                     }
                 )
                 AppTab.HISTORY -> HistoryScreen(
                     modifier = Modifier.padding(padding),
-                    refreshKey = refreshHistory
+                    refreshKey = refreshHistory,
+                    onRefresh = { refreshHistory++ }
                 )
                 AppTab.SETTINGS -> SettingsScreen(Modifier.padding(padding))
             }
@@ -181,9 +184,11 @@ private fun ScannerScreen(
     status: String,
     busy: Boolean,
     onCapture: (File) -> Unit,
-    onCreatePdf: () -> Unit
+    onCreatePdf: (File, String) -> Unit
 ) {
     val context = LocalContext.current
+    var showPdfNameDialog by remember { mutableStateOf(false) }
+    var pdfDocumentName by remember { mutableStateOf("") }
     val imageCapture = remember { ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build() }
     Column(modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
@@ -222,7 +227,7 @@ private fun ScannerScreen(
         }
         if (latestFile != null) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(onClick = onCreatePdf, modifier = Modifier.weight(1f)) {
+                OutlinedButton(onClick = { pdfDocumentName = latestFile.nameWithoutExtension; showPdfNameDialog = true }, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.Description, null); Text("Создать PDF")
                 }
                 OutlinedButton(onClick = { }) {
@@ -232,6 +237,23 @@ private fun ScannerScreen(
             if (recognizedText.isNotBlank()) ResultCard("Распознанный текст", recognizedText, Icons.Default.TextFields)
             if (barcodeText.isNotBlank()) ResultCard("QR-код / штрихкод", barcodeText, Icons.Default.QrCodeScanner)
         }
+    }
+    if (showPdfNameDialog && latestFile != null) {
+        AlertDialog(
+            onDismissRequest = { showPdfNameDialog = false },
+            title = { Text("Название документа") },
+            text = {
+                TextField(value = pdfDocumentName, onValueChange = { pdfDocumentName = it }, singleLine = true, label = { Text("Имя PDF-файла") })
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cleanName = pdfDocumentName.trim().replace(Regex("[\\\\/:*?\\\"<>|]"), "_").ifBlank { "Документ" }
+                    latestFile?.let { onCreatePdf(it, cleanName) }
+                    showPdfNameDialog = false
+                }) { Text("Создать документ") }
+            },
+            dismissButton = { TextButton(onClick = { showPdfNameDialog = false }) { Text("Отмена") } }
+        )
     }
 }
 
@@ -280,7 +302,7 @@ private fun processImage(
 }
 
 
-private fun createPdf(directory: File, source: File): File? {
+private fun createPdf(directory: File, source: File, documentName: String): File? {
     return try {
         val bitmap = BitmapFactory.decodeFile(source.absolutePath) ?: return null
         val document = PdfDocument()
@@ -289,7 +311,8 @@ private fun createPdf(directory: File, source: File): File? {
         page.canvas.drawBitmap(bitmap, 0f, 0f, null)
         document.finishPage(page)
         if (!directory.exists()) directory.mkdirs()
-        val output = File(directory, source.nameWithoutExtension + ".pdf")
+        val safeName = documentName.trim().removeSuffix(".pdf").ifBlank { "Документ" }
+        val output = File(directory, "$safeName.pdf")
         output.outputStream().use { document.writeTo(it) }
         document.close()
         bitmap.recycle()
@@ -308,8 +331,11 @@ private fun ResultCard(title: String, value: String, icon: androidx.compose.ui.g
 }
 
 @Composable
-private fun HistoryScreen(modifier: Modifier, refreshKey: Int) {
+private fun HistoryScreen(modifier: Modifier, refreshKey: Int, onRefresh: () -> Unit) {
     val context = LocalContext.current
+    var fileToRename by remember { mutableStateOf<File?>(null) }
+    var renameValue by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf<String?>(null) }
     val files = remember(refreshKey) {
         val scans = (context.getExternalFilesDir("Сканирования") ?: context.filesDir).listFiles()?.toList().orEmpty()
         val pdfs = (context.getExternalFilesDir("Документы") ?: context.filesDir).listFiles()?.toList().orEmpty()
@@ -331,11 +357,38 @@ private fun HistoryScreen(modifier: Modifier, refreshKey: Int) {
                                 Text(file.name, style = MaterialTheme.typography.bodyMedium)
                                 Text(SimpleDateFormat("dd.MM.yyyy HH:mm", Locale("ru")).format(Date(file.lastModified())), style = MaterialTheme.typography.labelSmall, color = Color.Gray)
                             }
+                            androidx.compose.material3.IconButton(onClick = { fileToRename = file; renameValue = file.nameWithoutExtension }) {
+                                Icon(Icons.Default.Edit, contentDescription = "Переименовать документ")
+                            }
                         }
                     }
                 }
             }
         }
+    }
+    if (fileToRename != null) {
+        AlertDialog(
+            onDismissRequest = { fileToRename = null },
+            title = { Text("Переименовать документ") },
+            text = { TextField(value = renameValue, onValueChange = { renameValue = it }, singleLine = true, label = { Text("Новое название") }) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val old = fileToRename
+                    val clean = renameValue.trim().replace(Regex("[\\\\/:*?\\\"<>|]"), "_").ifBlank { "Документ" }
+                    if (old != null) {
+                        val newFile = File(old.parentFile, clean + if (old.extension.isNotBlank()) ".${old.extension}" else "")
+                        if (newFile == old || (!newFile.exists() && old.renameTo(newFile))) {
+                            fileToRename = null
+                            onRefresh()
+                        } else message = "Не удалось переименовать. Возможно, такое имя уже занято."
+                    }
+                }) { Text("Сохранить") }
+            },
+            dismissButton = { TextButton(onClick = { fileToRename = null }) { Text("Отмена") } }
+        )
+    }
+    message?.let { msg ->
+        AlertDialog(onDismissRequest = { message = null }, title = { Text("Переименование") }, text = { Text(msg) }, confirmButton = { TextButton(onClick = { message = null }) { Text("Понятно") } })
     }
 }
 
