@@ -160,7 +160,9 @@ private fun CloudNodeScannerApp() {
                         val pdf = createPdf(context.getExternalFilesDir("Документы") ?: context.filesDir, source, name)
                         status = if (pdf != null) "Документ сохранён: ${pdf.name}" else "Не удалось создать PDF"
                         refreshHistory++
-                    }
+                    },
+                    onOpenHistory = { tab = AppTab.HISTORY; refreshHistory++ },
+                    onCaptureError = { error -> busy = false; status = error }
                 )
                 AppTab.HISTORY -> HistoryScreen(
                     modifier = Modifier.padding(padding),
@@ -184,7 +186,9 @@ private fun ScannerScreen(
     status: String,
     busy: Boolean,
     onCapture: (File) -> Unit,
-    onCreatePdf: (File, String) -> Unit
+    onCreatePdf: (File, String) -> Unit,
+    onOpenHistory: () -> Unit,
+    onCaptureError: (String) -> Unit
 ) {
     val context = LocalContext.current
     var showPdfNameDialog by remember { mutableStateOf(false) }
@@ -200,6 +204,7 @@ private fun ScannerScreen(
         if (hasCamera) {
             CameraPreview(imageCapture, Modifier.fillMaxWidth().weight(1f).height(260.dp))
             Button(
+                enabled = !busy,
                 onClick = {
                     val dir = context.getExternalFilesDir("Сканирования") ?: context.filesDir
                     if (!dir.exists()) dir.mkdirs()
@@ -207,7 +212,10 @@ private fun ScannerScreen(
                     val options = ImageCapture.OutputFileOptions.Builder(file).build()
                     imageCapture.takePicture(options, ContextCompat.getMainExecutor(context), object : ImageCapture.OnImageSavedCallback {
                         override fun onImageSaved(output: ImageCapture.OutputFileResults) { onCapture(file) }
-                        override fun onError(exception: ImageCaptureException) { }
+                        override fun onError(exception: ImageCaptureException) {
+                            file.delete()
+                            onCaptureError("Не удалось сделать снимок. Проверьте камеру и попробуйте ещё раз.")
+                        }
                     })
                 },
                 modifier = Modifier.fillMaxWidth().height(54.dp)
@@ -230,7 +238,7 @@ private fun ScannerScreen(
                 OutlinedButton(onClick = { pdfDocumentName = latestFile.nameWithoutExtension; showPdfNameDialog = true }, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.Description, null); Text("Создать PDF")
                 }
-                OutlinedButton(onClick = { }) {
+                OutlinedButton(onClick = onOpenHistory, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.FolderOpen, null); Text("Сохранено")
                 }
             }
@@ -264,16 +272,30 @@ private fun CameraPreview(imageCapture: ImageCapture, modifier: Modifier = Modif
     val previewView = remember { PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER } }
     DisposableEffect(lifecycleOwner) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        val executor = Executors.newSingleThreadExecutor()
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        var disposed = false
         cameraProviderFuture.addListener({
-            val provider = cameraProviderFuture.get()
-            val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
-            try {
-                provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
-            } catch (_: Exception) { }
-        }, ContextCompat.getMainExecutor(context))
-        onDispose { cameraProviderFuture.get()?.unbindAll(); executor.shutdown() }
+            if (!disposed) {
+                val provider = cameraProviderFuture.get()
+                val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
+                try {
+                    provider.unbindAll()
+                    provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+                } catch (_: Exception) {
+                    // Camera errors are surfaced when the user attempts to capture.
+                }
+            }
+        }, mainExecutor)
+        onDispose {
+            disposed = true
+            if (cameraProviderFuture.isDone) {
+                try { cameraProviderFuture.get().unbindAll() } catch (_: Exception) { }
+            } else {
+                cameraProviderFuture.addListener({
+                    try { cameraProviderFuture.get().unbindAll() } catch (_: Exception) { }
+                }, mainExecutor)
+            }
+        }
     }
     AndroidView(factory = { previewView }, modifier = modifier.background(Color.Black, RoundedCornerShape(18.dp)))
 }
@@ -371,21 +393,41 @@ private fun recognizeRussianText(context: android.content.Context, imageFile: Fi
 }
 
 private fun createPdf(directory: File, source: File, documentName: String): File? {
+    var bitmap: android.graphics.Bitmap? = null
+    val document = PdfDocument()
+    var output: File? = null
     return try {
-        val bitmap = BitmapFactory.decodeFile(source.absolutePath) ?: return null
-        val document = PdfDocument()
-        val pageInfo = PdfDocument.PageInfo.Builder(bitmap.width.coerceAtLeast(1), bitmap.height.coerceAtLeast(1), 1).create()
+        bitmap = BitmapFactory.decodeFile(source.absolutePath) ?: return null
+        val pageInfo = PdfDocument.PageInfo.Builder(
+            bitmap.width.coerceAtLeast(1),
+            bitmap.height.coerceAtLeast(1),
+            1
+        ).create()
         val page = document.startPage(pageInfo)
         page.canvas.drawBitmap(bitmap, 0f, 0f, null)
         document.finishPage(page)
-        if (!directory.exists()) directory.mkdirs()
-        val safeName = documentName.trim().removeSuffix(".pdf").ifBlank { "Документ" }
-        val output = File(directory, "$safeName.pdf")
-        output.outputStream().use { document.writeTo(it) }
-        document.close()
-        bitmap.recycle()
-        output
-    } catch (_: Exception) { null }
+
+        if (!directory.exists() && !directory.mkdirs()) return null
+        val safeName = documentName.trim().removeSuffix(".pdf")
+            .replace(Regex("[\\\\/:*?\\\"<>|]"), "_")
+            .ifBlank { "Документ" }
+        var candidate = File(directory, "$safeName.pdf")
+        var suffix = 2
+        while (candidate.exists()) {
+            candidate = File(directory, "$safeName ($suffix).pdf")
+            suffix++
+        }
+        if (!candidate.createNewFile()) return null
+        output = candidate
+        java.io.FileOutputStream(candidate).use { document.writeTo(it) }
+        candidate
+    } catch (_: Exception) {
+        output?.delete()
+        null
+    } finally {
+        try { document.close() } catch (_: Exception) { }
+        bitmap?.recycle()
+    }
 }
 
 @Composable
