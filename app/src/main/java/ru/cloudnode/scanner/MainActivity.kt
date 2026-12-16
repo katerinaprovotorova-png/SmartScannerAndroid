@@ -71,7 +71,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
+import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -287,20 +287,71 @@ private fun processImage(
 ) {
     val image = try { InputImage.fromFilePath(context, android.net.Uri.fromFile(file)) } catch (_: Exception) { null }
     if (image == null) { onComplete(); return }
-    val recognizer = TextRecognition.getClient(com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS)
     val scanner = BarcodeScanning.getClient()
-    var tasks = 2
-    fun finishOne() { tasks--; if (tasks == 0) { recognizer.close(); scanner.close(); onComplete() } }
-    recognizer.process(image)
-        .addOnSuccessListener { result -> onText(result.text) }
-        .addOnFailureListener { onText("Не удалось распознать текст") }
-        .addOnCompleteListener { finishOne() }
+    val executor = Executors.newSingleThreadExecutor()
+    executor.execute {
+        val text = try {
+            recognizeRussianText(context, file)
+        } catch (_: Exception) {
+            "Не удалось распознать текст. Проверьте подключение к интернету при первой загрузке языковой модели."
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).post { onText(text) }
+        executor.shutdown()
+    }
     scanner.process(image)
         .addOnSuccessListener { codes -> onBarcode(codes.mapNotNull { it.rawValue }.distinct().joinToString("\n")) }
         .addOnFailureListener { onBarcode("") }
-        .addOnCompleteListener { finishOne() }
+        .addOnCompleteListener { scanner.close(); onComplete() }
 }
 
+
+
+private fun recognizeRussianText(context: android.content.Context, imageFile: File): String {
+    val root = File(context.filesDir, "tesseract")
+    val tessdata = File(root, "tessdata")
+    if (!tessdata.exists() && !tessdata.mkdirs()) {
+        throw IllegalStateException("Не удалось создать каталог языковой модели")
+    }
+    val trainedData = File(tessdata, "rus.traineddata")
+    if (!trainedData.exists() || trainedData.length() < 1_000_000L) {
+        val temporary = File(tessdata, "rus.traineddata.download")
+        val connection = java.net.URL("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/rus.traineddata")
+            .openConnection() as java.net.HttpURLConnection
+        try {
+            connection.connectTimeout = 20000
+            connection.readTimeout = 60000
+            connection.instanceFollowRedirects = true
+            connection.connect()
+            if (connection.responseCode != java.net.HttpURLConnection.HTTP_OK) {
+                throw IllegalStateException("Не удалось загрузить русскую языковую модель")
+            }
+            connection.inputStream.use { input -> temporary.outputStream().use { output -> input.copyTo(output) } }
+        } finally {
+            connection.disconnect()
+        }
+        if (temporary.length() < 1_000_000L) {
+            temporary.delete()
+            throw IllegalStateException("Файл русской языковой модели повреждён")
+        }
+        if (trainedData.exists()) trainedData.delete()
+        if (!temporary.renameTo(trainedData)) {
+            temporary.delete()
+            throw IllegalStateException("Не удалось сохранить русскую языковую модель")
+        }
+    }
+
+    val tess = TessBaseAPI()
+    return try {
+        if (!tess.init(root.absolutePath, "rus")) {
+            throw IllegalStateException("Не удалось запустить русское распознавание")
+        }
+        tess.setImage(android.graphics.BitmapFactory.decodeFile(imageFile.absolutePath)
+            ?: throw IllegalStateException("Не удалось открыть изображение"))
+        tess.getUTF8Text()?.trim().orEmpty().ifBlank { "Текст на изображении не найден" }
+    } finally {
+        tess.recycle()
+    }
+}
 
 private fun createPdf(directory: File, source: File, documentName: String): File? {
     return try {
