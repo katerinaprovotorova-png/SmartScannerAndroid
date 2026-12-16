@@ -144,7 +144,7 @@ private fun CloudNodeScannerApp() {
                         barcodeText = ""
                         status = "Обрабатываем изображение…"
                         busy = true
-                        processImage(capture,
+                        processImage(context, capture,
                             onText = { recognizedText = it },
                             onBarcode = { barcodeText = it },
                             onComplete = {
@@ -258,12 +258,13 @@ private fun CameraPreview(imageCapture: ImageCapture, modifier: Modifier = Modif
 }
 
 private fun processImage(
+    context: android.content.Context,
     file: File,
     onText: (String) -> Unit,
     onBarcode: (String) -> Unit,
     onComplete: () -> Unit
 ) {
-    val image = try { InputImage.fromFilePath(AppContextHolder.context, android.net.Uri.fromFile(file)) } catch (_: Exception) { null }
+    val image = try { InputImage.fromFilePath(context, android.net.Uri.fromFile(file)) } catch (_: Exception) { null }
     if (image == null) { onComplete(); return }
     val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     val scanner = BarcodeScanning.getClient()
@@ -279,9 +280,6 @@ private fun processImage(
         .addOnCompleteListener { finishOne() }
 }
 
-private object AppContextHolder {
-    lateinit var context: android.content.Context
-}
 
 private fun createPdf(directory: File, source: File): File? {
     return try {
