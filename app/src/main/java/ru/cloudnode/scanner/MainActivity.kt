@@ -68,7 +68,7 @@ import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.google.mlkit.vision.text.cyrillic.CyrillicTextRecognizerOptions
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -266,7 +266,7 @@ private fun processImage(
 ) {
     val image = try { InputImage.fromFilePath(context, android.net.Uri.fromFile(file)) } catch (_: Exception) { null }
     if (image == null) { onComplete(); return }
-    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    val recognizer = TextRecognition.getClient(CyrillicTextRecognizerOptions.Builder().build())
     val scanner = BarcodeScanning.getClient()
     var tasks = 2
     fun finishOne() { tasks--; if (tasks == 0) { recognizer.close(); scanner.close(); onComplete() } }
