@@ -361,7 +361,7 @@ private fun correctDocumentPerspective(imageFile: File): Boolean {
     val maxDimension = 1600
     val scale = minOf(1f, maxDimension.toFloat() / maxOf(original.width, original.height))
     val analysisBitmap = if (scale < 1f) {
-        BitmapFactory.createScaledBitmap(
+        android.graphics.Bitmap.createScaledBitmap(
             original,
             (original.width * scale).toInt().coerceAtLeast(1),
             (original.height * scale).toInt().coerceAtLeast(1),
